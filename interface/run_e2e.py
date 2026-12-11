@@ -1254,6 +1254,11 @@ def map_args(
     )
     if _pb_probes is not None and _pb_probes > 0:
         ps_args["parity_bisect_max_probes"] = _pb_probes
+    _eec = h.get("early_engagement_check")
+    if _eec is None and os.environ.get("GEAK_EARLY_ENGAGEMENT_CHECK", "").strip():
+        _eec = os.environ["GEAK_EARLY_ENGAGEMENT_CHECK"]
+    if _eec is not None:
+        ps_args["early_engagement_check"] = "true" if _as_bool(_eec) else "false"
     # Recall policy is independent of the workload's measurement/acceptance contract.
     kb_basis = str(h.get("e2e_kb_metric_basis")
                    or os.environ.get("GEAK_E2E_KB_METRIC_BASIS", "")).strip()
