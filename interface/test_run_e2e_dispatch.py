@@ -445,7 +445,7 @@ class TestMapArgs(_RunE2ECase):
         self.patch_rx("subprocess", types.SimpleNamespace(
             run=lambda *_a, **_k: self.fail("no probe is available here")))
 
-    def test_w7900_identity_selects_vllm_on_gfx1100_only(self):
+    def test_w7900_identity_defaults_to_vllm_and_preserves_explicit_sglang(self):
         os.environ["GEAK_GPU_IDENTITY_JSON"] = json.dumps(_W7900_IDENTITY)
         ps = rx.map_args(self._handoff(
             eval_dir=str(self.tmp / "e2e_w7900"),
@@ -457,6 +457,15 @@ class TestMapArgs(_RunE2ECase):
         self.assertEqual(ps["expected_physical_cu_count"], 96)
         self.assertEqual(ps["backend"], "vllm")
         self.assertEqual(rx._expected_gpu_identity({}), _W7900_IDENTITY)
+
+        sglang = rx.map_args(self._handoff(
+            eval_dir=str(self.tmp / "e2e_w7900_sglang"),
+            expected_gfx="gfx1100", expected_target="w7900", framework="sglang",
+        ))
+        self.assertEqual(
+            (sglang["backend"], sglang["expected_target"], sglang["expected_gfx"]),
+            ("sglang", "w7900", "gfx1100"),
+        )
 
         self._no_probe()
         for gfx in ("gfx1201", "gfx1101", "gfx1102", "gfx950"):
@@ -3301,6 +3310,27 @@ class TestMain(_RunE2ECase):
         self.assertIn("Invoke the Workflow tool exactly once", plan["prompt"])
         self.assertFalse(self.result_path.exists())
 
+    def test_kernel_fusion_switch_is_forwarded_and_never_stops_the_run(self):
+        """KernelFusion is OFF by default and lives in the workflow: run_e2e forwards only its switch and knobs."""
+        self.patch_rx("invoke_workflow", lambda *a, **k: self.fail("dry-run must not invoke"))
+        for k in [k for k in os.environ if k == "GEAK_KERNEL_FUSION" or k.startswith("GEAK_KF_")]:
+            del os.environ[k]
+        kf_keys = lambda mapped: [k for k in mapped if k == "kernel_fusion" or k.startswith("kf_")]
+        rc, stdout = self._run(self._handoff(), "--dry-run")
+        self.assertEqual((rc, kf_keys(json.loads(stdout)["mapped_args"])), (0, []))
+        rc, stdout = self._run(self._handoff(kernel_fusion={"implementable_levels": "L1,L2"}), "--dry-run")
+        mapped = json.loads(stdout)["mapped_args"]
+        self.assertEqual((rc, mapped["kernel_fusion"], mapped["kf_implementable_levels"]), (0, "true", "L1,L2"))
+
+        def unloadable():
+            raise RuntimeError("kernel_fusion_args.py unreadable")
+        self.patch_rx("_kf_args", unloadable)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rx.main([str(self._handoff(kernel_fusion=True)), str(self.result_path), "--dry-run"])
+        self.assertEqual((rc, kf_keys(json.loads(out.getvalue())["mapped_args"])), (0, []))
+        self.assertIn("kernel_fusion: switch not applied (RuntimeError: kernel_fusion_args.py unreadable)", err.getvalue())
+
     def test_probe_less_dry_run_is_host_only(self):
         os.environ.pop("GEAK_GPU_IDENTITY_JSON", None)
         self.patch_rx(
@@ -3958,6 +3988,114 @@ class TestLiveLogTee(_RunE2ECase):
         # Still inert on the next call, and still silent.
         rx._live_log(["nor this"])
         self.assertTrue(rx._LIVE_LOG_BROKEN)
+
+
+class TestStagedPhaseAndSharedKbPrior(unittest.TestCase):
+    """Coverage for --phase extract/integrate, extract_manifest.json, and SHARED_KB prior."""
+
+    @staticmethod
+    def _base_handoff(tmp: str, **extra) -> dict:
+        h = {
+            "model_path": "/models/Qwen2.5-0.5B-Instruct",
+            "exp_root": tmp,
+            "framework": "vllm",
+            "tp": 1,
+            "gpu_ids": "0",
+            "workload": {"isl": 1024, "osl": 128, "conc": 4},
+            "expected_gfx": "gfx1201",
+            "expected_target": "r9700",
+            "expected_cu_count": 64,
+        }
+        h.update(extra)
+        return h
+
+    def test_cli_parsing_and_default_omission(self):
+        pos, flags, _, opts = rx._resolve_cli_options([
+            "h.json", "r.json", "--phase", "extract",
+            "--shared-kb-prior=/tmp/p.md", "--candidates-json", "/tmp/c.json", "--dry-run",
+        ])
+        self.assertEqual(pos, ["h.json", "r.json"])
+        self.assertIn("--dry-run", flags)
+        self.assertEqual(opts["phase"], "extract")
+        self.assertEqual(opts["shared_kb_prior_path"], "/tmp/p.md")
+        self.assertEqual(opts["candidates_json"], "/tmp/c.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = rx.map_args(self._base_handoff(tmp), 3600, dry_run=True)
+            for k in ("phases", "shared_kb_prior", "external_candidates"):
+                self.assertNotIn(k, ps)
+
+    def test_seed_shared_kb_all_branches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp) / "SHARED_KB.md"
+            self.assertIsNone(rx.seed_shared_kb(kb, prior_text="   "))
+            prior_file = Path(tmp) / "prior.md"
+            prior_file.write_text("- from file\n", encoding="utf-8")
+            self.assertEqual(rx.seed_shared_kb(kb, prior_path=prior_file), kb)
+            self.assertIn("from file", kb.read_text(encoding="utf-8"))
+            kb2 = Path(tmp) / "existing.md"
+            kb2.write_text("## Local\n- tile 64x64\n", encoding="utf-8")
+            rx.seed_shared_kb(kb2, prior_text="- prior v1")
+            rx.seed_shared_kb(kb2, prior_text="- prior v2")
+            txt = kb2.read_text(encoding="utf-8")
+            self.assertEqual(txt.count(rx.SHARED_KB_PRIOR_BEGIN), 1)
+            self.assertIn("prior v2", txt)
+            self.assertIn("tile 64x64", txt)
+
+    def test_resolve_shared_kb_prior_and_external_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_dir = Path(tmp) / "eval"
+            prior_file = Path(tmp) / "p.md"
+            prior_file.write_text("- hint\n", encoding="utf-8")
+            got = rx._resolve_shared_kb_prior(
+                {"shared_kb_prior_path": str(prior_file)}, str(eval_dir), dry_run=False
+            )
+            self.assertEqual(got, str(prior_file))
+            self.assertTrue((eval_dir / "deep_head" / "GLOBAL_KB.md").is_file())
+
+            eval_dir2 = Path(tmp) / "eval2"
+            got2 = rx._resolve_shared_kb_prior(
+                {"shared_kb_prior_text": "- inline hint"}, str(eval_dir2), dry_run=False
+            )
+            self.assertTrue(Path(got2).is_file())
+            self.assertTrue((eval_dir2 / "deep_head" / "GLOBAL_KB.md").is_file())
+
+            cands_dict = Path(tmp) / "cands_dict.json"
+            cands_dict.write_text(json.dumps({"candidates": [{"short_name": "k1"}, "bad"]}), encoding="utf-8")
+            self.assertEqual(
+                rx._load_external_candidates({}, {"candidates_json": str(cands_dict)}),
+                [{"short_name": "k1"}],
+            )
+            self.assertEqual(rx._load_external_candidates({"external_candidates": "not-a-list"}), [])
+
+    def test_manifest_round_trip_integrate_autoload_and_normalize_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_dir = Path(tmp) / "run_staged"
+            eval_dir.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(rx._write_extract_manifest(eval_dir, {}), "")
+            wf = {
+                "eval_dir": str(eval_dir),
+                "model_name": "Qwen2.5-0.5B-Instruct",
+                "extracted_heads": [{"short_name": "paged_attn", "task_dir": "/tmp/task"}],
+                "shared_kb_prior": "/tmp/prior.md",
+                "state": {"eval_dir": str(eval_dir), "baseline_throughput_tok_s": 908.28},
+            }
+            mpath = rx._write_extract_manifest(eval_dir, wf)
+            self.assertTrue(Path(mpath).is_file())
+            cands = Path(tmp) / "cands.json"
+            cands.write_text(json.dumps([{"short_name": "paged_attn", "isolated_speedup": 1.3}]), encoding="utf-8")
+            ps = rx.map_args(
+                self._base_handoff(tmp, eval_dir=str(eval_dir)),
+                3600, dry_run=True,
+                cli_opts={"phase": "integrate", "candidates_json": str(cands)},
+            )
+            self.assertEqual(ps["phases"], "integrate")
+            self.assertEqual(ps["state"]["baseline_throughput_tok_s"], 908.28)
+            self.assertEqual(len(ps["external_candidates"]), 1)
+
+            norm = rx.normalize_result(self._base_handoff(tmp, eval_dir=str(eval_dir)), wf)
+            self.assertEqual(norm["extracted_heads"], wf["extracted_heads"])
+            self.assertTrue(Path(norm["extract_manifest_path"]).is_file())
+            self.assertEqual(norm["shared_kb_prior"], "/tmp/prior.md")
 
 
 if __name__ == "__main__":
