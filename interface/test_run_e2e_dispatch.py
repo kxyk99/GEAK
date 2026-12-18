@@ -445,7 +445,7 @@ class TestMapArgs(_RunE2ECase):
         self.patch_rx("subprocess", types.SimpleNamespace(
             run=lambda *_a, **_k: self.fail("no probe is available here")))
 
-    def test_w7900_identity_selects_vllm_on_gfx1100_only(self):
+    def test_w7900_identity_defaults_to_vllm_and_preserves_explicit_sglang(self):
         os.environ["GEAK_GPU_IDENTITY_JSON"] = json.dumps(_W7900_IDENTITY)
         ps = rx.map_args(self._handoff(
             eval_dir=str(self.tmp / "e2e_w7900"),
@@ -457,6 +457,15 @@ class TestMapArgs(_RunE2ECase):
         self.assertEqual(ps["expected_physical_cu_count"], 96)
         self.assertEqual(ps["backend"], "vllm")
         self.assertEqual(rx._expected_gpu_identity({}), _W7900_IDENTITY)
+
+        sglang = rx.map_args(self._handoff(
+            eval_dir=str(self.tmp / "e2e_w7900_sglang"),
+            expected_gfx="gfx1100", expected_target="w7900", framework="sglang",
+        ))
+        self.assertEqual(
+            (sglang["backend"], sglang["expected_target"], sglang["expected_gfx"]),
+            ("sglang", "w7900", "gfx1100"),
+        )
 
         self._no_probe()
         for gfx in ("gfx1201", "gfx1101", "gfx1102", "gfx950"):
@@ -3301,6 +3310,27 @@ class TestMain(_RunE2ECase):
         self.assertIn("Invoke the Workflow tool exactly once", plan["prompt"])
         self.assertFalse(self.result_path.exists())
 
+    def test_kernel_fusion_switch_is_forwarded_and_never_stops_the_run(self):
+        """KernelFusion is OFF by default and lives in the workflow: run_e2e forwards only its switch and knobs."""
+        self.patch_rx("invoke_workflow", lambda *a, **k: self.fail("dry-run must not invoke"))
+        for k in [k for k in os.environ if k == "GEAK_KERNEL_FUSION" or k.startswith("GEAK_KF_")]:
+            del os.environ[k]
+        kf_keys = lambda mapped: [k for k in mapped if k == "kernel_fusion" or k.startswith("kf_")]
+        rc, stdout = self._run(self._handoff(), "--dry-run")
+        self.assertEqual((rc, kf_keys(json.loads(stdout)["mapped_args"])), (0, []))
+        rc, stdout = self._run(self._handoff(kernel_fusion={"implementable_levels": "L1,L2"}), "--dry-run")
+        mapped = json.loads(stdout)["mapped_args"]
+        self.assertEqual((rc, mapped["kernel_fusion"], mapped["kf_implementable_levels"]), (0, "true", "L1,L2"))
+
+        def unloadable():
+            raise RuntimeError("kernel_fusion_args.py unreadable")
+        self.patch_rx("_kf_args", unloadable)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rx.main([str(self._handoff(kernel_fusion=True)), str(self.result_path), "--dry-run"])
+        self.assertEqual((rc, kf_keys(json.loads(out.getvalue())["mapped_args"])), (0, []))
+        self.assertIn("kernel_fusion: switch not applied (RuntimeError: kernel_fusion_args.py unreadable)", err.getvalue())
+
     def test_probe_less_dry_run_is_host_only(self):
         os.environ.pop("GEAK_GPU_IDENTITY_JSON", None)
         self.patch_rx(
@@ -3958,6 +3988,85 @@ class TestLiveLogTee(_RunE2ECase):
         # Still inert on the next call, and still silent.
         rx._live_log(["nor this"])
         self.assertTrue(rx._LIVE_LOG_BROKEN)
+
+
+class TestRooflineAndHeadControls(unittest.TestCase):
+    """Coverage for --max-heads, --head-budget-s, and roofline de-weighting controls."""
+
+    @staticmethod
+    def _base_handoff(tmp: str, **extra) -> dict:
+        h = {
+            "model_path": "/models/Qwen2.5-7B-Instruct",
+            "exp_root": tmp,
+            "framework": "vllm",
+            "tp": 1,
+            "gpu_ids": "0",
+            "workload": {"isl": 1024, "osl": 128, "conc": 4},
+            "expected_gfx": "gfx1201",
+            "expected_target": "r9700",
+            "expected_cu_count": 64,
+        }
+        h.update(extra)
+        return h
+
+    def test_cli_parsing_all_forms(self):
+        pos, flags, timeout_s, opts = rx._resolve_cli_options([
+            "h.json", "r.json", "--timeout-s", "7200",
+            "--max-heads", "4", "--head-budget-s=1800",
+            "--no-roofline-deweight", "--roofline-sat-threshold", "90", "--dry-run",
+        ])
+        self.assertEqual(pos, ["h.json", "r.json"])
+        self.assertIn("--dry-run", flags)
+        self.assertEqual(timeout_s, 7200)
+        self.assertEqual(opts["max_heads"], 4)
+        self.assertEqual(opts["head_budget_s"], 1800)
+        self.assertIs(opts["roofline_deweight"], False)
+        self.assertEqual(opts["roofline_sat_threshold_pct"], 90.0)
+
+        _, _, _, opts_on = rx._resolve_cli_options([
+            "h.json", "r.json", "--roofline-deweight", "--roofline-sat-threshold=85.5",
+        ])
+        self.assertIs(opts_on["roofline_deweight"], True)
+        self.assertEqual(opts_on["roofline_sat_threshold_pct"], 85.5)
+
+    def test_map_args_omits_by_default_and_forwards_from_cli_handoff_and_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_default = rx.map_args(self._base_handoff(tmp), 3600, dry_run=True)
+            for k in ("head_budget", "head_budget_s", "roofline_deweight", "roofline_sat_threshold_pct"):
+                self.assertNotIn(k, ps_default)
+
+            ps_cli = rx.map_args(
+                self._base_handoff(tmp), 14400, dry_run=True,
+                cli_opts={
+                    "max_heads": 5, "head_budget_s": 2400,
+                    "roofline_deweight": True, "roofline_sat_threshold_pct": 88.0,
+                },
+            )
+            self.assertEqual(ps_cli["head_budget"], 5)
+            self.assertEqual(ps_cli["head_budget_s"], 2400)
+            self.assertEqual(ps_cli["roofline_deweight"], "true")
+            self.assertEqual(ps_cli["roofline_sat_threshold_pct"], 88.0)
+
+            saved = {k: os.environ.get(k) for k in (
+                "GEAK_MAX_HEADS", "GEAK_HEAD_BUDGET_S",
+                "GEAK_ROOFLINE_DEWEIGHT", "GEAK_ROOFLINE_SAT_THRESHOLD_PCT",
+            )}
+            try:
+                os.environ["GEAK_MAX_HEADS"] = "3"
+                os.environ["GEAK_HEAD_BUDGET_S"] = "900"
+                os.environ["GEAK_ROOFLINE_DEWEIGHT"] = "false"
+                os.environ["GEAK_ROOFLINE_SAT_THRESHOLD_PCT"] = "92.5"
+                ps_env = rx.map_args(self._base_handoff(tmp), 3600, dry_run=True)
+                self.assertEqual(ps_env["head_budget"], 3)
+                self.assertEqual(ps_env["head_budget_s"], 900)
+                self.assertEqual(ps_env["roofline_deweight"], "false")
+                self.assertEqual(ps_env["roofline_sat_threshold_pct"], 92.5)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":
